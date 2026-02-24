@@ -1,0 +1,567 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { 
+  getFirestore, 
+  doc, 
+  collection, 
+  onSnapshot, 
+  query, 
+  where, 
+  addDoc, 
+  deleteDoc, 
+  updateDoc,
+  serverTimestamp,
+  setLogLevel
+} from 'firebase/firestore';
+import { 
+  Plus, 
+  Search, 
+  Image as ImageIcon, 
+  Trash2, 
+  Edit3, 
+  LayoutGrid, 
+  Save,
+  X,
+  ChevronRight,
+  Monitor,
+  Smartphone,
+  Link as LinkIcon,
+  Loader2,
+  List,
+  Download,
+  Eye,
+  Printer,
+  ExternalLink,
+  CheckCircle2,
+  AlertCircle,
+  Maximize2,
+  Check,
+  Zap,
+  Lock,
+  Unlock,
+  KeyRound
+} from 'lucide-react';
+
+// --- Firebase 配置 ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'game-record-app';
+
+// --- 常數定義 ---
+const CATEGORIES = ["國際館", "特殊", "魚機", "棋牌", "遊樂場", "彩金", "經典"];
+const ADMIN_PIN = "8888"; // ★ 管理員解鎖密碼 ★
+
+const App = () => {
+  const [db, setDb] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [currentCategory, setCurrentCategory] = useState("國際館");
+  const [games, setGames] = useState([]);
+  
+  // 權限與視窗狀態
+  const [isAdmin, setIsAdmin] = useState(false); 
+  const [showAuthModal, setShowAuthModal] = useState(false); 
+  const [pinInput, setPinInput] = useState("");
+  
+  const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isPreviewModalOpen, setIsPreviewModalOpen] = useState(false);
+  const [isLightboxOpen, setIsLightboxOpen] = useState(false);
+  
+  const [editingGame, setEditingGame] = useState(null);
+  const [previewingGame, setPreviewingGame] = useState(null);
+  const [activeEnlargedImage, setActiveEnlargedImage] = useState(null);
+  
+  const [editTab, setEditTab] = useState("Mobile"); 
+  const [previewTab, setPreviewTab] = useState("Mobile"); 
+  
+  const [searchQuery, setSearchQuery] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
+  const [viewMode, setViewMode] = useState('grid'); 
+  const [statusMessage, setStatusMessage] = useState({ text: "", type: "" });
+
+  const [formData, setFormData] = useState({
+    gameName: "",
+    memo: "",
+    pcImages: [{ url: "", desc: "" }],
+    mobileImages: [{ url: "", desc: "" }]
+  });
+
+  // 1. Firebase 初始化
+  useEffect(() => {
+    const initFirebase = async () => {
+      try {
+        const app = initializeApp(firebaseConfig);
+        const firestore = getFirestore(app);
+        const auth = getAuth(app);
+        if (typeof __initial_auth_token !== 'undefined') {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+        onAuthStateChanged(auth, (user) => {
+          if (user) {
+            setUserId(user.uid);
+            setDb(firestore);
+            setIsAuthReady(true);
+          }
+        });
+      } catch (error) {
+        showStatus("初始化失敗", "error");
+      }
+    };
+    initFirebase();
+  }, []);
+
+  // 2. 監聽 Firestore 資料
+  useEffect(() => {
+    if (!isAuthReady || !db || !userId) return;
+    const gamesRef = collection(db, 'artifacts', appId, 'public', 'data', 'game_records');
+    const q = query(gamesRef, where("category", "==", currentCategory));
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const gameData = snapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      const sorted = [...gameData].sort((a, b) => {
+        const getT = (item) => (item.createdAt && typeof item.createdAt.toMillis === 'function') ? item.createdAt.toMillis() : Date.now();
+        return getT(b) - getT(a);
+      });
+      setGames(sorted);
+    });
+
+    return () => unsubscribe();
+  }, [isAuthReady, db, userId, currentCategory]);
+
+  const showStatus = (text, type = "info") => {
+    setStatusMessage({ text, type });
+    setTimeout(() => setStatusMessage({ text: "", type: "" }), 4000);
+  };
+
+  // 管理員驗證處理
+  const handleAuthSubmit = () => {
+    if (pinInput === ADMIN_PIN) {
+      setIsAdmin(true);
+      setShowAuthModal(false);
+      setPinInput("");
+      showStatus("管理員模式已解鎖", "success");
+    } else {
+      showStatus("密碼錯誤", "error");
+      setPinInput("");
+    }
+  };
+
+  const handleToggleAdmin = () => {
+    if (isAdmin) {
+      setIsAdmin(false);
+      showStatus("已切換為訪客唯讀模式", "info");
+    } else {
+      setShowAuthModal(true);
+    }
+  };
+
+  const autoConvertUrl = (url) => {
+    if (!url) return "";
+    const driveRegex = /https?:\/\/drive\.google\.com\/(?:file\/d\/|open\?id=)([a-zA-Z0-9_-]+)/;
+    const match = url.match(driveRegex);
+    if (match && match[1]) return `https://drive.google.com/uc?export=view&id=${match[1]}`;
+    return url;
+  };
+
+  const correctImageData = (images) => {
+    if (!images || !Array.isArray(images)) return [{ url: "", desc: "" }];
+    return images.map(img => {
+      if (typeof img === 'string') return { url: img, desc: "" };
+      return { url: String(img.url || ""), desc: String(img.desc || "") };
+    });
+  };
+
+  const handleOpenEdit = (game = null) => {
+    if (!isAdmin) return;
+    setStatusMessage({ text: "", type: "" });
+    setEditTab("Mobile"); 
+    if (game) {
+      setEditingGame(game);
+      setFormData({
+        gameName: String(game.gameName || ""),
+        memo: String(game.memo || ""),
+        pcImages: correctImageData(game.pcImages || game.images),
+        mobileImages: correctImageData(game.mobileImages)
+      });
+    } else {
+      setEditingGame(null);
+      setFormData({ gameName: "", memo: "", pcImages: [{ url: "", desc: "" }], mobileImages: [{ url: "", desc: "" }] });
+    }
+    setIsEditModalOpen(true);
+  };
+
+  const handleOpenPreview = (game) => {
+    setPreviewingGame(game);
+    setPreviewTab("Mobile"); 
+    setIsPreviewModalOpen(true);
+  };
+
+  const handleEnlargeImage = (url) => {
+    setActiveEnlargedImage(url);
+    setIsLightboxOpen(true);
+  };
+
+  const updateImageField = (index, field, value) => {
+    const listKey = editTab === "PC" ? 'pcImages' : 'mobileImages';
+    const newImages = [...formData[listKey]];
+    let finalValue = value;
+    if (field === 'url') finalValue = autoConvertUrl(value);
+    newImages[index][field] = finalValue;
+    setFormData({ ...formData, [listKey]: newImages });
+  };
+
+  const addImageField = () => {
+    const listKey = editTab === "PC" ? 'pcImages' : 'mobileImages';
+    setFormData({ ...formData, [listKey]: [...formData[listKey], { url: "", desc: "" }] });
+  };
+
+  const addPresetField = (desc) => {
+    const listKey = editTab === "PC" ? 'pcImages' : 'mobileImages';
+    const currentList = formData[listKey];
+    if (currentList.length === 1 && !currentList[0].url && !currentList[0].desc) {
+      setFormData({ ...formData, [listKey]: [{ url: "", desc: desc }] });
+    } else {
+      setFormData({ ...formData, [listKey]: [...currentList, { url: "", desc: desc }] });
+    }
+  };
+
+  const removeImageField = (index) => {
+    const listKey = editTab === "PC" ? 'pcImages' : 'mobileImages';
+    const newImages = formData[listKey].filter((_, i) => i !== index);
+    setFormData({ ...formData, [listKey]: newImages.length > 0 ? newImages : [{ url: "", desc: "" }] });
+  };
+
+  const handleSave = async () => {
+    if (!isAdmin) return;
+    if (!formData.gameName.trim()) { showStatus("請輸入名稱", "error"); return; }
+    setIsSaving(true);
+    
+    const filterValid = (list) => list
+      .filter(img => img && typeof img.url === 'string' && img.url.trim() !== "")
+      .map(img => ({ url: img.url.trim(), desc: String(img.desc || "").trim() }));
+    
+    const dataToSave = {
+      gameName: String(formData.gameName).trim(),
+      category: currentCategory,
+      memo: String(formData.memo || ""),
+      pcImages: filterValid(formData.pcImages),
+      mobileImages: filterValid(formData.mobileImages),
+      updatedAt: serverTimestamp(),
+      updatedBy: userId
+    };
+
+    try {
+      if (editingGame) {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'game_records', editingGame.id), dataToSave);
+        showStatus("更新成功", "success");
+      } else {
+        await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'game_records'), { ...dataToSave, createdAt: serverTimestamp() });
+        showStatus("新增成功", "success");
+      }
+      setIsEditModalOpen(false);
+    } catch (e) {
+      showStatus("儲存失敗", "error");
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDelete = async (id) => {
+    if (!isAdmin || !window.confirm("確定要刪除這筆紀錄嗎？")) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'game_records', id));
+      showStatus("已刪除", "info");
+    } catch (e) {
+      showStatus("刪除失敗", "error");
+    }
+  };
+
+  const exportToCSV = () => {
+    if (games.length === 0) return;
+    const headers = ["分類", "遊戲名稱", "手機圖片數", "PC圖片數", "最後更新"];
+    const rows = games.map(g => [
+      String(g.category || ""),
+      String(g.gameName || ""),
+      g.mobileImages?.length || 0,
+      g.pcImages?.length || 0,
+      g.updatedAt?.toDate()?.toLocaleDateString() || ""
+    ]);
+    let csvContent = "\uFEFF" + headers.join(",") + "\n" + rows.map(r => r.join(",")).join("\n");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([csvContent], { type: 'text/csv;charset=utf-8;' }));
+    link.download = `星城圖庫匯出_${currentCategory}.csv`;
+    link.click();
+  };
+
+  const filteredGames = games.filter(g => String(g.gameName || "").toLowerCase().includes(searchQuery.toLowerCase()));
+
+  if (!isAuthReady) return <div className="h-screen flex items-center justify-center bg-slate-50"><Loader2 className="animate-spin text-indigo-600" size={40} /></div>;
+
+  return (
+    <div className="flex flex-col h-screen bg-slate-50 font-sans text-slate-900 print:bg-white">
+      {statusMessage.text && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[100] animate-in fade-in slide-in-from-top-4 duration-300">
+          <div className={`px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-3 font-bold text-sm ${statusMessage.type === "error" ? "bg-red-600 text-white" : statusMessage.type === "success" ? "bg-green-600 text-white" : "bg-indigo-600 text-white"}`}>
+            {statusMessage.type === "success" ? <Check size={18} /> : <AlertCircle size={18} />} {statusMessage.text}
+          </div>
+        </div>
+      )}
+
+      <header className="bg-white border-b px-6 py-4 flex items-center justify-between shadow-sm sticky top-0 z-10 print:hidden">
+        <div className="flex items-center gap-3">
+          <div className="bg-indigo-600 p-2 rounded-lg text-white shadow-lg"><Monitor size={24} /></div>
+          <div>
+            <h1 className="text-xl font-bold text-slate-800 tracking-tight">星城介面紀錄圖庫</h1>
+            <p className="text-[10px] text-indigo-600 font-bold uppercase tracking-widest italic">{isAdmin ? "Admin Manager Mode" : "Visitor Read-Only Mode"}</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3">
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={16} />
+            <input type="text" placeholder="搜尋遊戲名稱..." className="pl-9 pr-4 py-2 bg-slate-100 border-none rounded-full text-sm focus:ring-2 focus:ring-indigo-500 w-48 md:w-64 transition-all" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} />
+          </div>
+          <button onClick={handleToggleAdmin} className={`p-2 rounded-lg transition-all ${isAdmin ? "bg-blue-100 text-blue-600 shadow-inner" : "bg-slate-100 text-slate-400 hover:text-indigo-600"}`} title={isAdmin ? "鎖定 (切換回訪客)" : "解鎖 (進入管理模式)"}>
+            {isAdmin ? <Unlock size={20} /> : <Lock size={20} />}
+          </button>
+          <button onClick={() => window.print()} className="p-2 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg"><Printer size={20} /></button>
+          <button onClick={exportToCSV} className="p-2 text-slate-500 hover:text-green-600 hover:bg-green-50 rounded-lg"><Download size={20} /></button>
+        </div>
+      </header>
+
+      <div className="flex flex-1 overflow-hidden">
+        <aside className="w-60 bg-white border-r flex flex-col print:hidden">
+          <div className="p-4 text-[10px] font-bold text-slate-400 tracking-widest uppercase border-b bg-slate-50/50">館別分類</div>
+          <nav className="flex-1 overflow-y-auto p-2">
+            {CATEGORIES.map((cat) => (
+              <button key={cat} onClick={() => setCurrentCategory(cat)} className={`w-full flex items-center justify-between px-4 py-3 rounded-xl mb-1 text-sm font-semibold transition-all ${currentCategory === cat ? "bg-indigo-50 text-indigo-700 shadow-sm" : "text-slate-500 hover:bg-slate-50"}`}>
+                <div className="flex items-center gap-3"><LayoutGrid size={18} className={currentCategory === cat ? "text-indigo-600" : "text-slate-300"} />{cat}</div>
+                {currentCategory === cat && <ChevronRight size={14} />}
+              </button>
+            ))}
+          </nav>
+        </aside>
+
+        <main className="flex-1 overflow-y-auto p-6 bg-slate-50/30 print:p-0">
+          <div className="max-w-6xl mx-auto">
+            <div className="flex justify-between items-end mb-8 print:mb-4">
+              <div>
+                <h2 className="text-3xl font-black text-slate-800 print:text-2xl">{currentCategory}</h2>
+                <p className="text-slate-400 text-sm mt-1 font-medium italic">目前共計 {filteredGames.length} 筆資料</p>
+              </div>
+              <div className="flex gap-2 print:hidden">
+                {isAdmin && (
+                  <button onClick={() => handleOpenEdit()} className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2.5 rounded-xl flex items-center gap-2 font-bold shadow-lg shadow-indigo-100 transition-all active:scale-95">
+                    <Plus size={20} /> 新增遊戲館畫面
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {filteredGames.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-32 bg-white rounded-[32px] border-2 border-dashed border-slate-200 print:hidden text-center px-10">
+                <ImageIcon size={64} className="text-slate-100 mb-6" />
+                <h3 className="text-xl font-bold text-slate-700">尚未有任何畫面紀錄</h3>
+                <p className="text-slate-400 mt-2 max-w-xs mb-8">{isAdmin ? "點擊新增按鈕開始整理紀錄。" : "管理員尚未在此館別新增任何資料。"}</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8 print:grid-cols-1">
+                {filteredGames.map((game) => (
+                  <div key={game.id} className="bg-white rounded-[28px] shadow-sm border border-slate-200 overflow-hidden group hover:shadow-2xl hover:-translate-y-1 transition-all flex flex-col print:shadow-none print:border print:break-inside-avoid print:mb-8">
+                    <div className="h-56 bg-slate-50 relative overflow-hidden flex items-center justify-center border-b cursor-pointer" onClick={() => handleOpenPreview(game)}>
+                      {game.mobileImages?.length > 0 ? (
+                        <img src={game.mobileImages[0].url} className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700" alt="" />
+                      ) : (game.pcImages?.length > 0) ? (
+                        <img src={game.pcImages[0].url} className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700" alt="" />
+                      ) : (
+                        <ImageIcon size={40} className="text-slate-200" />
+                      )}
+                      
+                      <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-all flex flex-col items-center justify-center gap-3">
+                        <button onClick={(e) => { e.stopPropagation(); handleOpenPreview(game); }} className="px-5 py-2.5 bg-white text-indigo-700 rounded-xl font-bold shadow-xl flex items-center gap-2 transform translate-y-4 group-hover:translate-y-0 transition-all duration-300"><Eye size={18} /> 前往預覽</button>
+                        {isAdmin && (
+                          <div className="flex gap-2 transform translate-y-4 group-hover:translate-y-0 transition-all duration-300 delay-75">
+                            <button onClick={(e) => { e.stopPropagation(); handleOpenEdit(game); }} className="p-2.5 bg-white/90 backdrop-blur rounded-xl text-slate-700 hover:text-indigo-600 shadow-xl"><Edit3 size={18} /></button>
+                            <button onClick={(e) => { e.stopPropagation(); handleDelete(game.id); }} className="p-2.5 bg-white/90 backdrop-blur rounded-xl text-slate-700 hover:text-red-600 shadow-xl"><Trash2 size={18} /></button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="absolute bottom-4 left-4 flex gap-1.5">
+                        {game.mobileImages?.length > 0 && <div className="px-2 py-1 bg-white/90 backdrop-blur rounded-lg text-[9px] font-black text-blue-600 border border-blue-100 shadow-sm flex items-center gap-1"><Smartphone size={10} /> {game.mobileImages.length}</div>}
+                        {game.pcImages?.length > 0 && <div className="px-2 py-1 bg-white/90 backdrop-blur rounded-lg text-[9px] font-black text-indigo-600 border border-indigo-100 shadow-sm flex items-center gap-1"><Monitor size={10} /> {game.pcImages.length}</div>}
+                      </div>
+                    </div>
+
+                    <div className="p-6">
+                      <h4 className="font-black text-xl text-slate-800 line-clamp-1">{String(game.gameName || "")}</h4>
+                      <div className="bg-slate-50 p-3 rounded-xl my-3 text-xs text-slate-500 line-clamp-2 h-10 overflow-hidden leading-relaxed">{String(game.memo || "無備註說明")}</div>
+                      <div className="flex items-center justify-between pt-2 border-t border-slate-50">
+                        <span className="text-[10px] text-slate-400 font-bold uppercase tracking-widest italic">{game.updatedAt?.toDate()?.toLocaleDateString() || "RECENT"}</span>
+                        <button onClick={() => handleOpenPreview(game)} className="text-[10px] font-black text-indigo-600 hover:underline flex items-center gap-1">查看詳情 <ChevronRight size={10} /></button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* --- Auth Modal --- */}
+      {showAuthModal && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setShowAuthModal(false)}></div>
+          <div className="relative bg-white rounded-3xl shadow-2xl p-8 w-full max-w-sm animate-in zoom-in duration-200">
+            <div className="flex flex-col items-center text-center">
+              <div className="bg-indigo-50 p-4 rounded-full text-indigo-600 mb-4"><KeyRound size={32} /></div>
+              <h3 className="text-xl font-bold text-slate-800 mb-2">管理員身分驗證</h3>
+              <p className="text-slate-400 text-sm mb-6">請輸入管理密碼以開啟編輯權限</p>
+              <input type="password" placeholder="請輸入 4 位數密碼..." className="w-full px-5 py-4 bg-slate-50 border-2 border-slate-100 rounded-2xl outline-none focus:border-indigo-600 text-center text-2xl tracking-[1em] font-black mb-6" value={pinInput} onChange={(e) => setPinInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleAuthSubmit()} />
+              <div className="flex gap-3 w-full">
+                <button onClick={() => setShowAuthModal(false)} className="flex-1 py-3 font-bold text-slate-400">取消</button>
+                <button onClick={handleAuthSubmit} className="flex-[2] py-3 bg-indigo-600 text-white rounded-xl font-bold shadow-lg shadow-indigo-100">確認解鎖</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- Preview Modal --- */}
+      {isPreviewModalOpen && previewingGame && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-md" onClick={() => setIsPreviewModalOpen(false)}></div>
+          <div className="relative bg-white rounded-[40px] shadow-2xl w-full max-w-5xl flex flex-col max-h-[90vh] overflow-hidden animate-in fade-in zoom-in duration-300">
+            <div className="px-10 py-8 border-b flex justify-between items-center bg-slate-50/50">
+              <div>
+                <h3 className="text-2xl font-black text-slate-800">{String(previewingGame.gameName || "")}</h3>
+                <div className="flex items-center gap-4 mt-2">
+                  <div className="flex bg-slate-200/60 p-1 rounded-xl">
+                    <button onClick={() => setPreviewTab("Mobile")} className={`px-4 py-1.5 rounded-lg text-xs font-black flex items-center gap-2 transition-all ${previewTab === "Mobile" ? "bg-white text-blue-700 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}><Smartphone size={14} /> 手機版 ({previewingGame.mobileImages?.length || 0})</button>
+                    <button onClick={() => setPreviewTab("PC")} className={`px-4 py-1.5 rounded-lg text-xs font-black flex items-center gap-2 transition-all ${previewTab === "PC" ? "bg-white text-indigo-700 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}><Monitor size={14} /> PC 版 ({previewingGame.pcImages?.length || 0})</button>
+                  </div>
+                </div>
+              </div>
+              <div className="flex gap-2">
+                {isAdmin && <button onClick={() => { setIsPreviewModalOpen(false); handleOpenEdit(previewingGame); }} className="p-3 bg-indigo-50 text-indigo-700 rounded-2xl hover:bg-indigo-100 transition-all flex items-center gap-2 font-bold text-sm"><Edit3 size={18} /> 編輯</button>}
+                <button onClick={() => setIsPreviewModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-2"><X size={32} /></button>
+              </div>
+            </div>
+            <div className="p-10 overflow-y-auto space-y-10">
+              {previewingGame.memo && (
+                <div className="bg-slate-50 border border-slate-100 p-6 rounded-[28px]">
+                  <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3 flex items-center gap-2"><AlertCircle size={14} /> 總體備註</h4>
+                  <p className="text-slate-700 leading-relaxed whitespace-pre-wrap text-sm">{String(previewingGame.memo || "")}</p>
+                </div>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                {((previewTab === "PC" ? previewingGame.pcImages : previewingGame.mobileImages) || []).length > 0 ? (
+                  (previewTab === "PC" ? previewingGame.pcImages : previewingGame.mobileImages).map((img, idx) => (
+                    <div key={idx} className={`flex flex-col gap-4 p-4 rounded-[32px] border ${previewTab === 'PC' ? 'bg-indigo-50/30 border-indigo-100' : 'bg-blue-50/30 border-blue-100'}`}>
+                      <div className="aspect-video bg-white rounded-[24px] overflow-hidden border shadow-sm cursor-zoom-in relative group" onClick={() => handleEnlargeImage(img.url)}>
+                        <img src={img.url} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" alt="" />
+                        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/20 transition-all flex items-center justify-center"><Maximize2 className="text-white opacity-0 group-hover:opacity-100 transition-opacity" size={32} /></div>
+                      </div>
+                      <div className="px-2">
+                        <div className={`text-[10px] font-black uppercase tracking-widest mb-1 ${previewTab === 'PC' ? 'text-indigo-400' : 'text-blue-400'}`}>{previewTab === 'PC' ? 'PC' : '手機'} 畫面 {idx + 1} 描述</div>
+                        <div className="text-slate-800 font-bold text-base leading-relaxed">{String(img.desc || "未填寫描述")}</div>
+                      </div>
+                    </div>
+                  ))
+                ) : <div className="col-span-full py-20 text-center bg-slate-50 rounded-[40px] border-2 border-dashed border-slate-200 text-slate-400 font-bold">目前此平台 ({previewTab}) 尚無截圖資料</div>}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- Edit Modal --- */}
+      {isEditModalOpen && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => !isSaving && setIsEditModalOpen(false)}></div>
+          <div className="relative bg-white rounded-[40px] shadow-2xl w-full max-w-2xl flex flex-col max-h-[90vh] overflow-hidden animate-in fade-in zoom-in duration-200">
+            <div className="px-10 py-8 border-b flex justify-between items-center bg-slate-50/50">
+              <div>
+                <h3 className="text-xl font-bold text-slate-800">{editingGame ? "修改紀錄內容" : "建立新紀錄 - 新增遊戲館畫面"}</h3>
+                <div className="flex bg-slate-200/60 p-1 rounded-xl mt-3 w-fit">
+                  <button onClick={() => setEditTab("Mobile")} className={`px-5 py-1.5 rounded-lg text-xs font-black flex items-center gap-2 transition-all ${editTab === "Mobile" ? "bg-blue-600 text-white shadow-md" : "text-slate-500 hover:text-slate-700"}`}><Smartphone size={14} /> 手機版</button>
+                  <button onClick={() => setEditTab("PC")} className={`px-5 py-1.5 rounded-lg text-xs font-black flex items-center gap-2 transition-all ${editTab === "PC" ? "bg-indigo-600 text-white shadow-md" : "text-slate-500 hover:text-slate-700"}`}><Monitor size={14} /> PC 版</button>
+                </div>
+              </div>
+              <button onClick={() => setIsEditModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-2"><X size={28} /></button>
+            </div>
+            <div className="p-10 overflow-y-auto space-y-8">
+              <div className="relative">
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3 block">遊戲館名稱 <span className="text-red-500">*</span></label>
+                <input type="text" placeholder="例如：Game_XXX遊樂場" className="w-full px-0 py-2 border-b-2 border-slate-100 outline-none focus:border-indigo-600 transition-all text-2xl font-black bg-transparent" value={formData.gameName} onChange={(e) => setFormData({...formData, gameName: e.target.value})} />
+              </div>
+              <div>
+                <div className="flex flex-col md:flex-row md:items-center justify-between mb-4 gap-3">
+                  <div className="flex flex-col gap-1">
+                    <label className={`text-[10px] font-black uppercase tracking-widest block font-bold ${editTab === 'PC' ? 'text-indigo-500' : 'text-blue-500'}`}>{editTab === 'PC' ? 'PC' : '手機'} 截圖網址與描述</label>
+                    <div className="flex items-center gap-1.5 mt-1">
+                      <Zap size={12} className="text-amber-500" /><span className="text-[10px] text-slate-400 font-bold">預設：</span>
+                      <button onClick={() => addPresetField("押注前")} className="text-[10px] px-2 py-0.5 bg-slate-100 hover:bg-slate-200 rounded-md font-bold">押注前</button>
+                      <button onClick={() => addPresetField("遊戲中")} className="text-[10px] px-2 py-0.5 bg-slate-100 hover:bg-slate-200 rounded-md font-bold">遊戲中</button>
+                      <button onClick={() => addPresetField("開獎")} className="text-[10px] px-2 py-0.5 bg-slate-100 hover:bg-slate-200 rounded-md font-bold">開獎</button>
+                    </div>
+                  </div>
+                  <button onClick={addImageField} className="text-indigo-600 text-xs font-black hover:bg-indigo-50 px-3 py-1 rounded-full flex items-center gap-1 transition-colors"><Plus size={14} /> 增加畫面</button>
+                </div>
+                <div className="space-y-4">
+                  {(editTab === "PC" ? formData.pcImages : formData.mobileImages).map((img, idx) => (
+                    <div key={idx} className={`p-5 rounded-3xl border space-y-3 relative group ${editTab === 'PC' ? 'bg-indigo-50/30 border-indigo-100' : 'bg-blue-50/30 border-blue-100'}`}>
+                      <div className="flex gap-4">
+                        <div className="flex-1 relative">
+                          <LinkIcon className="absolute left-3 top-3.5 text-slate-300" size={14} />
+                          <input type="text" placeholder="貼上網址..." className="w-full pl-9 pr-4 py-3 rounded-xl border border-slate-200 text-sm focus:ring-2 focus:ring-indigo-500 outline-none" value={img.url} onChange={(e) => updateImageField(idx, 'url', e.target.value)} />
+                        </div>
+                        <div className="w-12 h-12 bg-white rounded-xl border flex-shrink-0 overflow-hidden flex items-center justify-center shadow-sm">{img.url ? <img src={img.url} className="w-full h-full object-cover" alt="" /> : <ImageIcon size={16} className="text-slate-200" />}</div>
+                      </div>
+                      <input type="text" placeholder="畫面描述..." className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:ring-2 focus:ring-indigo-500 outline-none bg-white font-medium shadow-sm" value={img.desc} onChange={(e) => updateImageField(idx, 'desc', e.target.value)} />
+                      <button onClick={() => removeImageField(idx)} className="absolute -right-2 -top-2 bg-white text-slate-400 hover:text-red-500 shadow-lg p-1.5 rounded-full"><X size={14} /></button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3 block">總體備註 (通用)</label>
+                <textarea rows="3" placeholder="輸入調整說明..." className="w-full px-5 py-4 rounded-3xl border border-slate-200 outline-none focus:ring-2 focus:ring-indigo-500 bg-slate-50 text-sm resize-none" value={formData.memo} onChange={(e) => setFormData({...formData, memo: e.target.value})}></textarea>
+              </div>
+            </div>
+            <div className="p-10 border-t bg-slate-50/80 flex gap-4">
+              <button onClick={() => setIsEditModalOpen(false)} className="flex-1 py-4 font-bold text-slate-400">取消</button>
+              <button onClick={handleSave} disabled={isSaving} className="flex-[2] py-4 bg-indigo-600 text-white rounded-2xl font-black shadow-xl disabled:opacity-50">{isSaving ? "儲存中..." : "確認儲存"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- Lightbox --- */}
+      {isLightboxOpen && activeEnlargedImage && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-xl" onClick={() => setIsLightboxOpen(false)}></div>
+          <button onClick={() => setIsLightboxOpen(false)} className="absolute top-6 right-6 text-white/50 hover:text-white z-10 p-2"><X size={48} /></button>
+          <div className="relative max-w-full max-h-full flex items-center justify-center animate-in zoom-in duration-300">
+            <img src={activeEnlargedImage} className="max-w-full max-h-[90vh] object-contain shadow-2xl rounded-lg" alt="" />
+          </div>
+        </div>
+      )}
+      
+      <footer className="bg-white border-t px-6 py-2 flex justify-between items-center text-[9px] text-slate-400 font-black uppercase tracking-widest print:hidden">
+        <div>星城圖庫 v6.1 (Auth Fix)</div>
+        <div className="flex gap-4">
+          <span className="text-indigo-500">App ID: {appId}</span>
+          <span>UID: {userId}</span>
+        </div>
+      </footer>
+    </div>
+  );
+};
+
+export default App;
